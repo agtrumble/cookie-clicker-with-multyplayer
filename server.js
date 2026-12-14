@@ -1,0 +1,26 @@
+// Persistent Shared Cookies server. Run with: npm install && npm start
+const express = require('express');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { WebSocketServer, WebSocket } = require('ws');
+const app = express();
+app.use(express.json({ limit: '3mb' }));
+app.use((req,res,next)=>{res.setHeader('Access-Control-Allow-Origin', process.env.ALLOWED_ORIGIN || '*');res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');res.setHeader('Access-Control-Allow-Headers','Content-Type');if(req.method==='OPTIONS')return res.sendStatus(204);next();});
+const server=http.createServer(app), wss=new WebSocketServer({server,path:'/ws'});
+const DATA_DIR=process.env.DATA_DIR||path.join(__dirname,'data');fs.mkdirSync(DATA_DIR,{recursive:true});const DB_FILE=path.join(DATA_DIR,'shared-cookies.json');
+let db={rooms:{},users:{}};try{if(fs.existsSync(DB_FILE))db=JSON.parse(fs.readFileSync(DB_FILE,'utf8'));}catch(e){console.error('Could not read database; starting empty:',e.message);}
+function persist(){const tmp=DB_FILE+'.tmp';fs.writeFileSync(tmp,JSON.stringify(db));fs.renameSync(tmp,DB_FILE);}
+function code(){const chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<6;i++)s+=chars[Math.floor(Math.random()*chars.length)];return s;}
+function roomById(id){return db.rooms[id]||null;}
+function member(room,userId){return !!room.members[userId];}
+function safeRoom(room){return {id:room.id,code:room.code,name:room.name,hostId:room.hostId};}
+function send(ws,obj){if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify(obj));}
+function memberList(room){const out={};for(const [id,m] of Object.entries(room.members))out[id]={role:id===room.hostId?'host':'member',name:m.name||'Clicker'};return out;}
+function broadcast(roomId,obj,except){for(const c of wss.clients){if(c.readyState===WebSocket.OPEN&&c.roomId===roomId&&c!==except)send(c,obj);}}
+app.post('/api/shared/create',(req,res)=>{const {userId,save,name}=req.body||{};if(!userId||typeof save!=='string'||save.length<10)return res.status(400).json({error:'Missing user or save data.'});const u=db.users[userId]||(db.users[userId]={created:[],joined:[]});u.created=u.created.filter(id=>db.rooms[id]);if(u.created.length>=2)return res.status(403).json({error:'You can host a maximum of 2 shared cookies.'});let c=code();while(Object.values(db.rooms).some(r=>r.code===c))c=code();const id='room_'+require('crypto').randomBytes(12).toString('hex');const room={id,code:c,name:(String(name||'Shared bakery').slice(0,32)),hostId:userId,save,members:{[userId]:{joinedAt:Date.now(),name:'Clicker 1'}},createdAt:Date.now(),updatedAt:Date.now()};db.rooms[id]=room;u.created.push(id);if(!u.joined.includes(id))u.joined.push(id);persist();res.json(safeRoom(room));});
+app.post('/api/shared/join',(req,res)=>{const {userId,code:invite}=req.body||{};if(!userId||!invite)return res.status(400).json({error:'Enter a user and invite code.'});const room=Object.values(db.rooms).find(r=>r.code===String(invite).toUpperCase());if(!room)return res.status(404).json({error:'That invite code was not found.'});const u=db.users[userId]||(db.users[userId]={created:[],joined:[]});u.joined=u.joined.filter(id=>db.rooms[id]);if(!u.joined.includes(room.id)&&u.joined.length>=6)return res.status(403).json({error:'You can join up to 6 shared cookies.'});if(!member(room,userId)&&Object.keys(room.members).length>=5)return res.status(403).json({error:'This shared cookie already has 5 clickers.'});if(!member(room,userId))room.members[userId]={joinedAt:Date.now(),name:'Clicker'};if(!u.joined.includes(room.id))u.joined.push(room.id);persist();broadcast(room.id,{type:'members',members:memberList(room)});res.json(safeRoom(room));});
+app.get('/api/shared/:id',(req,res)=>{const room=roomById(req.params.id);if(!room)return res.status(404).json({error:'Shared cookie not found.'});const userId=String(req.query.userId||'');if(!member(room,userId))return res.status(403).json({error:'You have not joined this shared cookie.'});res.json({...safeRoom(room),save:room.save,members:memberList(room)});});
+wss.on('connection',(ws,req)=>{const u=new URL(req.url,'http://localhost'),room=roomById(u.searchParams.get('room')),userId=u.searchParams.get('userId');if(!room||!member(room,userId)){ws.close(1008,'Not a member');return;}ws.roomId=room.id;ws.userId=userId;send(ws,{type:'init',save:room.save,members:memberList(room)});broadcast(room.id,{type:'members',members:memberList(room)},ws);ws.on('message',raw=>{let m;try{m=JSON.parse(raw.toString());}catch{return;}if(m.type==='save'&&typeof m.save==='string'&&m.save.length>10&&m.save.length<2500000){room.save=m.save;room.updatedAt=Date.now();persist();broadcast(room.id,{type:'save',save:room.save,userId},ws);}else if(m.type==='cursor'&&Number.isFinite(m.x)&&Number.isFinite(m.y)){broadcast(room.id,{type:'cursor',userId,name:room.members[userId].name||'Clicker',x:Math.max(0,Math.min(1,m.x)),y:Math.max(0,Math.min(1,m.y))},ws);}});ws.on('close',()=>broadcast(room.id,{type:'members',members:memberList(room)}));});
+app.get('/health',(req,res)=>res.json({ok:true,rooms:Object.keys(db.rooms).length}));
+const PORT=process.env.PORT||3000;server.listen(PORT,()=>console.log('Shared Cookies server listening on '+PORT));
